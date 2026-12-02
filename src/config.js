@@ -52,6 +52,8 @@ function load(argv = []) {
     agentPath: opt('--agent-path') || e.AGENT_PATH || '',
     keepKeyEnv: flag('--keep-key-env') || e.KEEP_KEY_ENV === '1',
     allowTools: flag('--allow-tools'),
+    vocab: e.VOCAB || '',
+    fixes: e.FIXES || '',
     codes: parseCodes(e.ACCESS_CODES),
     codeDailyMinutes: Number(e.CODE_DAILY_MINUTES || 120),
     notesDir: path.resolve(e.NOTES_DIR || 'kilazi-live-notes'),
