@@ -1,5 +1,5 @@
 'use strict';
-// Kilazi Live, browser side: capture, cut on silence, upload, show.
+// Kilazi Live, browser side: capture you and the call tab separately, cut on silence, upload, show.
 (() => {
   const $ = (id) => document.getElementById(id);
   const store = {
@@ -35,6 +35,9 @@
     $('code').value = store.get('code');
     $('key').value = store.get('key');
     $('lang').value = store.get('lang');
+    $('to').value = store.get('to');
+    $('vocab').value = store.get('vocab');
+    $('fix').value = store.get('fix');
     $('settingsNote').textContent = cfg.needsCode
       ? 'This server hands out access codes. Enter yours, or use your own OpenAI key instead.'
       : cfg.serverKey ? 'This server has its own key. Your key is optional.' : 'Paste your OpenAI key to start.';
@@ -51,6 +54,9 @@
     store.set('key', $('key').value.trim());
     store.set('provider', $('provider').value);
     store.set('lang', $('lang').value);
+    store.set('to', $('to').value);
+    store.set('vocab', $('vocab').value.trim());
+    store.set('fix', $('fix').value.trim());
     tagProvider();
   });
   if (!store.get('consent')) $('consent').hidden = false;
@@ -60,23 +66,159 @@
   function status(text) { $('status').textContent = text; }
 
   // ---------- capture ----------
+  // Two independent chains when a call tab is shared: the microphone is you,
+  // the tab is everyone else. Each chain cuts its own audio on silence, so the
+  // two sides never blur into one line and every line knows who said it.
+  const PREROLL_MS = 350;  // audio kept before speech starts, so first words are not clipped
+  const HANGOVER_MS = 480; // silence that ends a chunk
+  const OPEN_DB = 9;       // dB above the noise floor that starts speech
+  const CLOSE_DB = 5;      // dB above the floor below which silence is counted
+  const MIN_SEG_MS = 600;
+  const MIN_VOICE_MS = 400; // less real speech than this is a noise blip
+  const MIN_SNR_DB = 13;    // a chunk whose peak stays this close to the floor is room tone
+  const MAX_SEG_MS = 5500;  // long speech is cut so it streams in
+  const WIN_MS = 30;        // analysis window
+
   const WORKLET = `class Tap extends AudioWorkletProcessor {
-    constructor() { super(); this.buf = new Float32Array(2048); this.n = 0; }
-    process(inputs) {
-      const ch = inputs[0] && inputs[0][0];
-      if (ch) for (let i = 0; i < ch.length; i++) { this.buf[this.n++] = ch[i]; if (this.n === 2048) { this.port.postMessage(this.buf.slice(0)); this.n = 0; } }
-      return true;
-    }
+    process(inputs) { const ch = inputs[0] && inputs[0][0]; if (ch && ch.length) this.port.postMessage(new Float32Array(ch)); return true; }
   } registerProcessor('tap', Tap);`;
 
   function rms(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; return Math.sqrt(s / a.length); }
-  function meter(analyser, el) {
-    if (!analyser) return 0;
-    const a = new Float32Array(analyser.fftSize);
-    analyser.getFloatTimeDomainData(a);
-    const v = rms(a);
-    el.style.backgroundSize = Math.min(100, v * 600) + '% 100%';
-    return v;
+  function paintMeter(el, level) { el.style.backgroundSize = Math.min(100, level * 600) + '% 100%'; }
+
+  function makeChain(ctx, stream, who, isTab) {
+    const sr = ctx.sampleRate;
+    const src = ctx.createMediaStreamSource(stream);
+    // Explicit mono downmix: tab audio is stereo, and reading one channel
+    // would lose a voice panned to the other side.
+    const mono = ctx.createGain();
+    mono.channelCount = 1; mono.channelCountMode = 'explicit'; mono.channelInterpretation = 'speakers';
+    const tap = new AudioWorkletNode(ctx, 'tap');
+    src.connect(mono); mono.connect(tap); tap.connect(state.mute);
+    const C = {
+      who, isTab, level: 0, floorDb: -50, inSpeech: false,
+      seg: [], segDb: [], segLen: 0, voicedMs: 0, silentMs: 0, startAt: 0,
+      pre: [], preLen: 0, win: [], winLen: 0,
+      nodes: [src, mono, tap],
+    };
+    tap.port.onmessage = (ev) => {
+      if (!state) return;
+      C.win.push(ev.data); C.winLen += ev.data.length;
+      const need = Math.round(sr * WIN_MS / 1000);
+      while (C.winLen >= need) {
+        const w = new Float32Array(need);
+        let o = 0;
+        while (o < need) {
+          const b = C.win[0], take = Math.min(b.length, need - o);
+          w.set(take === b.length ? b : b.subarray(0, take), o); o += take;
+          if (take === b.length) C.win.shift(); else C.win[0] = b.subarray(take);
+        }
+        C.winLen -= need;
+        onWindow(C, w, sr);
+      }
+    };
+    C.flush = () => { if (C.inSpeech) cut(C, true, sr); };
+    C.close = () => { for (const n of C.nodes) { try { n.disconnect(); } catch { /* gone */ } } tap.port.onmessage = null; };
+    return C;
+  }
+
+  function onWindow(C, w, sr) {
+    const n = w.length, dtMs = (n / sr) * 1000;
+    const level = rms(w);
+    const db = 20 * Math.log10(level + 1e-9);
+    C.level = C.level * 0.6 + level * 0.4;
+    // Noise floor that drops fast and climbs slowly: speech never drags it up,
+    // a changing room still moves it. In dB, so a quiet mic and a loud tab
+    // behave the same.
+    C.floorDb += (db - C.floorDb) * (db < C.floorDb ? 0.35 : 0.0008);
+    C.floorDb = Math.min(Math.max(C.floorDb, -85), -20);
+    // Digital silence on a tab pulls the floor very low; an absolute floor
+    // keeps codec noise from opening a chunk.
+    const openT = Math.max(C.floorDb + OPEN_DB, C.isTab ? -55 : -Infinity);
+    const closeT = Math.max(C.floorDb + CLOSE_DB, C.isTab ? -60 : -Infinity);
+    if (!C.inSpeech) {
+      C.pre.push(w); C.preLen += n;
+      while (C.preLen > sr * PREROLL_MS / 1000 && C.pre.length > 1) { C.preLen -= C.pre[0].length; C.pre.shift(); }
+      if (db > openT) {
+        C.inSpeech = true;
+        C.seg = C.pre.slice(); C.segDb = C.pre.map(() => C.floorDb); C.segLen = C.preLen;
+        C.pre = []; C.preLen = 0;
+        C.startAt = Date.now() - (C.segLen / sr) * 1000;
+        C.voicedMs = dtMs; C.silentMs = 0;
+        C.seg.push(w); C.segDb.push(db); C.segLen += n;
+      }
+      return;
+    }
+    C.seg.push(w); C.segDb.push(db); C.segLen += n;
+    if (db > closeT) { C.silentMs = 0; C.voicedMs += dtMs; } else C.silentMs += dtMs;
+    const segMs = (C.segLen / sr) * 1000;
+    if (C.silentMs >= HANGOVER_MS && segMs >= MIN_SEG_MS) cut(C, true, sr);
+    else if (segMs >= MAX_SEG_MS) cut(C, false, sr);
+  }
+
+  function cut(C, closed, sr) {
+    let chunks = C.seg, dbs = C.segDb, carry = [], carryDb = [];
+    const startAt = C.startAt, voiced = C.voicedMs;
+    if (!closed && dbs.length > 8) {
+      // Cut while still talking: split at the quietest window of the last
+      // 1.5 s, so the cut falls between words, and carry the rest over.
+      const look = Math.min(dbs.length - 1, Math.round(1500 / WIN_MS));
+      let bi = dbs.length - 1, bv = Infinity;
+      for (let k = dbs.length - look; k < dbs.length; k++) if (dbs[k] < bv) { bv = dbs[k]; bi = k; }
+      carry = chunks.slice(bi + 1); carryDb = dbs.slice(bi + 1);
+      chunks = chunks.slice(0, bi + 1); dbs = dbs.slice(0, bi + 1);
+    }
+    C.silentMs = 0;
+    if (closed) {
+      C.inSpeech = false; C.seg = []; C.segDb = []; C.segLen = 0; C.voicedMs = 0;
+    } else {
+      C.seg = carry; C.segDb = carryDb;
+      C.segLen = carry.reduce((t, c) => t + c.length, 0);
+      C.startAt = Date.now() - (C.segLen / sr) * 1000;
+      C.voicedMs = carry.length * WIN_MS;
+    }
+    const total = chunks.reduce((t, c) => t + c.length, 0);
+    if (voiced < MIN_VOICE_MS || total < sr * 0.4) return;
+    const peakDb = dbs.reduce((m, d) => Math.max(m, d), -120);
+    if (peakDb - C.floorDb < MIN_SNR_DB) return; // room tone: the model would invent words for it
+    // Trim trailing silence to about 250 ms.
+    const keep = closed ? Math.max(Math.floor(sr * 0.5), total - Math.floor(sr * (HANGOVER_MS - 250) / 1000)) : total;
+    const flat = new Float32Array(keep);
+    let o = 0;
+    for (const c of chunks) {
+      if (o >= keep) break;
+      const take = Math.min(c.length, keep - o);
+      flat.set(take === c.length ? c : c.subarray(0, take), o); o += take;
+    }
+    const pcm = resample(flat, sr, RATE);
+    // Level a quiet microphone up (at most 12x, so hiss is not turned into speech).
+    if (!C.isTab) {
+      let peak = 0; for (let k = 0; k < pcm.length; k++) peak = Math.max(peak, Math.abs(pcm[k]));
+      if (peak > 1e-4 && peak < 0.7) { const g = Math.min(0.7 / peak, 12); for (let k = 0; k < pcm.length; k++) pcm[k] *= g; }
+    }
+    upload(toWav(pcm), ++state.seq, startAt, state.labels ? C.who : '');
+  }
+
+  function resample(f32, from, to) {
+    if (from === to) return f32;
+    const ratio = from / to, n = Math.floor(f32.length / ratio), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = Math.floor(i * ratio), b = Math.min(f32.length - 1, Math.floor((i + 1) * ratio));
+      let sum = 0, c = 0; for (let k = a; k <= b; k++) { sum += f32[k]; c++; }
+      out[i] = sum / c;
+    }
+    return out;
+  }
+
+  function toWav(pcm) {
+    const n = pcm.length, buf = new ArrayBuffer(44 + n * 2), dv = new DataView(buf);
+    const w = (p, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(p + i, str.charCodeAt(i)); };
+    w(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, RATE, true); dv.setUint32(28, RATE * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    w(36, 'data'); dv.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) { const x = Math.max(-1, Math.min(1, pcm[i])); dv.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+    return new Blob([buf], { type: 'audio/wav' });
   }
 
   async function start(withTab) {
@@ -84,7 +226,10 @@
     banner('');
     let mic, tab;
     try {
-      mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      // Echo cancellation stays on so the call playing from your speakers is not
+      // heard twice. Gain control and noise suppression are off: they clip the
+      // first words and swallow quiet speech; chunks are levelled here instead.
+      mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
     } catch (e) { return banner('No microphone: allow mic access for this page and try again.'); }
     if (withTab) {
       try {
@@ -93,34 +238,24 @@
       if (!tab.getAudioTracks().length) banner("Only your mic is coming in. Share again and tick 'Also share tab audio' in Chrome's dialog.");
     }
     const ctx = new AudioContext();
+    if (ctx.state === 'suspended') await ctx.resume();
     await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })));
-    const tap = new AudioWorkletNode(ctx, 'tap');
-    const mix = ctx.createGain();
-    const mute = ctx.createGain(); mute.gain.value = 0;
-    mix.connect(tap); tap.connect(mute); mute.connect(ctx.destination);
-    const micSrc = ctx.createMediaStreamSource(mic);
-    const micAn = ctx.createAnalyser(); micAn.fftSize = 1024;
-    micSrc.connect(mix); micSrc.connect(micAn);
-    let tabAn = null;
-    if (tab && tab.getAudioTracks().length) {
-      const tabSrc = ctx.createMediaStreamSource(new MediaStream(tab.getAudioTracks()));
-      tabAn = ctx.createAnalyser(); tabAn.fftSize = 1024;
-      tabSrc.connect(mix); tabSrc.connect(tabAn);
-    }
-    if (tab) tab.getVideoTracks().forEach((t) => t.addEventListener('ended', stop));
+    const mute = ctx.createGain(); mute.gain.value = 0; mute.connect(ctx.destination);
+    const hasTabAudio = !!(tab && tab.getAudioTracks().length);
     state = {
-      ctx, mic, tab, tap, micAn, tabAn, t0: Date.now(), seq: 0,
+      ctx, mic, tab, mute, t0: Date.now(), seq: 0, labels: hasTabAudio,
       id: new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-'),
-      seg: { frames: [], speechMs: 0, silenceMs: 0, startAt: Date.now() }, preroll: [],
-      floor: 0.01, tabSilentMs: 0, warnedTab: false, copilotCount: 0, lastCopilotLen: 0,
+      tabSilentMs: 0, warnedTab: false, copilotCount: 0, lastCopilotLen: 0,
     };
-    tap.port.onmessage = (ev) => onFrame(ev.data);
+    state.micChain = makeChain(ctx, mic, 'you', false);
+    if (hasTabAudio) state.tabChain = makeChain(ctx, new MediaStream(tab.getAudioTracks()), 'them', true);
+    if (tab) tab.getVideoTracks().forEach((t) => t.addEventListener('ended', stop));
     state.timer = setInterval(tick, 250);
     state.copilotTimer = setInterval(() => { if ($('auto').checked) runCopilot(); }, 60000);
     state.saveTimer = setInterval(() => save(true), 30000);
     $('dot').classList.add('on');
     $('stop').hidden = false; $('startCall').hidden = true; $('startMic').hidden = true;
-    status(tab ? 'mic + tab' : 'mic');
+    status(hasTabAudio ? 'you + them' : 'mic');
     if (!lines.length) $('lines').innerHTML = '';
   }
 
@@ -128,78 +263,47 @@
     if (!state) return;
     const s = Math.floor((Date.now() - state.t0) / 1000);
     $('clock').textContent = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
-    const m = meter(state.micAn, $('micMeter'));
-    const t = meter(state.tabAn, $('tabMeter'));
-    if (state.tabAn && !state.warnedTab) {
+    const m = state.micChain.level, t = state.tabChain ? state.tabChain.level : 0;
+    paintMeter($('micMeter'), m); paintMeter($('tabMeter'), t);
+    if (state.tabChain && !state.warnedTab) {
       state.tabSilentMs = t < 0.002 && m > 0.01 ? state.tabSilentMs + 250 : (t >= 0.002 ? 0 : state.tabSilentMs);
       if (state.tabSilentMs > 20000) { state.warnedTab = true; banner("The call tab is silent while you talk. If the others can't be heard here, share again and tick 'Also share tab audio'."); }
     }
   }
 
-  // Cut on silence: a chunk ends after 0.7 s of quiet, or at 15 s.
-  function onFrame(f) {
-    const s = state; if (!s) return;
-    const ms = (f.length / s.ctx.sampleRate) * 1000;
-    const v = rms(f);
-    s.floor = v < s.floor ? v : s.floor * 0.999 + v * 0.001;
-    const speaking = v > Math.max(0.006, s.floor * 3);
-    const seg = s.seg;
-    if (!seg.frames.length && !speaking) {
-      s.preroll.push(f); if (s.preroll.length > 6) s.preroll.shift();
-      return;
+  function settingsQuery(prevText) {
+    const q = { lang: store.get('lang'), vocab: store.get('vocab'), fix: store.get('fix'), to: store.get('to') };
+    if (q.to) q.ctx = prevText;
+    for (const k of Object.keys(q)) if (!q[k]) delete q[k];
+    return new URLSearchParams(q);
+  }
+
+  async function upload(wav, seq, at, who) {
+    const line = { seq, at, who, text: '', translation: '', pending: true };
+    lines.push(line); lines.sort((a, b) => a.at - b.at); render();
+    // Earlier lines go along only as context for the translator, never as a
+    // prompt for the speech model.
+    const prev = lines.filter((l) => l.text && l !== line).slice(-3).map((l) => l.text).join('\n');
+    const url = '/api/transcribe?' + settingsQuery(prev);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await fetch(url, { method: 'POST', headers: headers({ 'Content-Type': 'audio/wav' }), body: wav });
+        const j = await r.json();
+        if (!r.ok) { banner(j.error || 'Transcription failed.'); if (r.status === 401) $('settings').showModal(); }
+        line.text = (j.text || '').trim();
+        line.translation = (j.translation || '').trim();
+        break;
+      } catch {
+        if (attempt === 0) { await new Promise((ok) => setTimeout(ok, 800)); continue; }
+        banner('Lost the connection to the server; still listening.');
+      }
     }
-    if (!seg.frames.length) { seg.frames.push(...s.preroll); s.preroll = []; seg.startAt = Date.now(); }
-    seg.frames.push(f);
-    if (speaking) { seg.speechMs += ms; seg.silenceMs = 0; } else seg.silenceMs += ms;
-    const dur = seg.frames.length * ms;
-    if ((seg.silenceMs >= 700 && dur >= 1200) || dur >= 15000) flush();
-  }
-
-  function flush() {
-    const s = state; if (!s) return;
-    const seg = s.seg;
-    s.seg = { frames: [], speechMs: 0, silenceMs: 0, startAt: Date.now() };
-    if (seg.speechMs < 300) return;
-    const wav = toWav(seg.frames, s.ctx.sampleRate);
-    upload(wav, ++s.seq, seg.startAt);
-  }
-
-  function toWav(frames, inRate) {
-    const total = frames.reduce((n, f) => n + f.length, 0);
-    const all = new Float32Array(total);
-    let o = 0; for (const f of frames) { all.set(f, o); o += f.length; }
-    const ratio = inRate / RATE, n = Math.floor(total / ratio);
-    const buf = new ArrayBuffer(44 + n * 2), dv = new DataView(buf);
-    const w = (p, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(p + i, str.charCodeAt(i)); };
-    w(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
-    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
-    dv.setUint32(24, RATE, true); dv.setUint32(28, RATE * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
-    w(36, 'data'); dv.setUint32(40, n * 2, true);
-    for (let i = 0; i < n; i++) {
-      const a = Math.floor(i * ratio), b = Math.min(total - 1, Math.floor((i + 1) * ratio));
-      let sum = 0, c = 0; for (let k = a; k <= b; k++) { sum += all[k]; c++; }
-      const x = Math.max(-1, Math.min(1, sum / c));
-      dv.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
-    }
-    return new Blob([buf], { type: 'audio/wav' });
-  }
-
-  async function upload(wav, seq, at) {
-    const line = { seq, at, text: '', pending: true };
-    lines.push(line); lines.sort((a, b) => a.seq - b.seq); render();
-    const prev = lines.filter((l) => l.text).map((l) => l.text).join(' ').slice(-300);
-    const q = new URLSearchParams({ lang: store.get('lang'), prompt: prev });
-    try {
-      const r = await fetch('/api/transcribe?' + q, { method: 'POST', headers: headers({ 'Content-Type': 'audio/wav' }), body: wav });
-      const j = await r.json();
-      if (!r.ok) { banner(j.error || 'Transcription failed.'); if (r.status === 401) $('settings').showModal(); }
-      line.text = (j.text || '').trim();
-    } catch { banner('Lost the connection to the server; still listening.'); }
     line.pending = false;
     const i = lines.indexOf(line); if (!line.text && i >= 0) lines.splice(i, 1);
     render();
   }
 
+  const WHO = { you: 'You', them: 'Them' };
   function render() {
     const box = $('lines');
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -209,21 +313,25 @@
       if (l.pending) p.className = 'pending';
       const t = document.createElement('time');
       t.textContent = new Date(l.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      p.append(t, document.createTextNode(l.pending ? '...' : l.text));
+      p.append(t);
+      if (l.who) { const b = document.createElement('b'); b.className = 'who ' + l.who; b.textContent = WHO[l.who]; p.append(b); }
+      p.append(document.createTextNode(l.pending ? '...' : l.text));
+      if (l.translation) { const tr = document.createElement('span'); tr.className = 'tr'; tr.textContent = l.translation; p.append(tr); }
       box.append(p);
     }
     if (atBottom) box.scrollTop = box.scrollHeight;
   }
 
   function transcriptText() {
-    return lines.filter((l) => l.text).map((l) => `[${new Date(l.at).toLocaleTimeString()}] ${l.text}`).join('\n');
+    return lines.filter((l) => l.text).map((l) => `[${new Date(l.at).toLocaleTimeString()}] ${l.who ? WHO[l.who] + ': ' : ''}${l.text}${l.translation ? ` (${l.translation})` : ''}`).join('\n');
   }
 
   function stop() {
     const s = state; if (!s) return;
-    flush();
+    s.micChain.flush(); if (s.tabChain) s.tabChain.flush();
     state = null;
     clearInterval(s.timer); clearInterval(s.copilotTimer); clearInterval(s.saveTimer);
+    s.micChain.close(); if (s.tabChain) s.tabChain.close();
     s.mic.getTracks().forEach((t) => t.stop());
     if (s.tab) s.tab.getTracks().forEach((t) => t.stop());
     s.ctx.close();

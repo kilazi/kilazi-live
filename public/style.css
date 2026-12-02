@@ -40,6 +40,9 @@ aside { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
 .lines p { margin: 0 0 10px; }
 .lines time { font: 12px var(--mono); color: var(--dim); margin-right: 10px; }
 .lines .pending { color: var(--dim); }
+.lines .who { font: 600 12px var(--mono); margin-right: 8px; color: var(--dim); }
+.lines .who.you { color: var(--accent); }
+.lines .tr { display: block; color: var(--dim); font-size: 13px; margin: 2px 0 0 0; padding-left: 2px; }
 .empty { color: var(--dim); }
 .copilot-out { white-space: pre-wrap; overflow-y: auto; max-height: 40vh; min-height: 120px; }
 .copilot-out.busy { opacity: .6; }

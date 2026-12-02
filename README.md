@@ -1,15 +1,16 @@
 # kilazi-live
 Writes a live transcript of your calls in your browser, and an AI copilot reads along and suggests what to say next.
 
-![kilazi-live page with a demo transcript, copilot and notes](docs/page.png)
+![kilazi-live page with a demo transcript marked You and Them, copilot and notes](docs/page.png)
 
-Demo call: the real page and server, with a stand-in transcription endpoint and made-up lines.
+Demo call: the real page and server, two synthetic voices (mic and call tab), a stand-in transcription endpoint and made-up lines.
 
 ```
 npx github:kilazi/kilazi-live
 ```
 
 It opens a page on your computer: paste your OpenAI key in Settings (it runs the transcription), press Start, pick the call's Chrome tab and tick "Also share tab audio".
+Lines are marked You (your mic) and Them (the call tab). Settings can translate each line and take names to spell right.
 Needs Node 18+ and Chrome. Notes save as markdown in `./kilazi-live-notes`. Copilot can also be Claude Code or Codex: add `--provider claude`.
 
 ## Why not Otter, Fireflies and the like?
